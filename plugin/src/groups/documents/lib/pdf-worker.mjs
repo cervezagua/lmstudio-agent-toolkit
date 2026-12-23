@@ -7,13 +7,15 @@
 // Prints one line of JSON: {ok, ...result} or {ok:false, error}.
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 
 const [mode, file, ...rest] = process.argv.slice(2);
 
-// Exit only once the line has been written. A pipe is written asynchronously on macOS and Linux, so
-// exiting straight after console.log cut off everything past the pipe's buffer (about 64 KB), and a
-// long document came back as half a line of JSON.
-const finish = result => process.stdout.write(`${JSON.stringify(result)}\n`, () => process.exit(0));
+// Node exits by itself once the line is written and PDF.js is idle. Calling process.exit here cut off
+// long output on macOS and Linux, where a pipe is written asynchronously, and on Windows it crashed
+// Node while the image decoders' WebAssembly was still being compiled. The timer is a fallback for
+// something left open; unref'd, it does not itself keep the process alive.
+const finish = result => process.stdout.write(`${JSON.stringify(result)}\n`, () => setTimeout(() => process.exit(0), 5000).unref());
 
 function parsePageRange(text, totalPages) {
   if (!text || !text.trim()) return Array.from({ length: totalPages }, (_, i) => i + 1);
@@ -37,6 +39,13 @@ async function readBytes() {
   return bytes;
 }
 
+/**
+ * unpdf's own PDF.js build leaves out the WebAssembly decoders for fax (CCITT), JBIG2 and JPEG 2000
+ * images, so scanned pages came out blank. The full pdfjs-dist has them. PDF.js reads these folders
+ * with fs.readFile in Node, so they are plain paths, not file: URLs, and must end in "/".
+ */
+const pdfjsFolder = name => fileURLToPath(new URL(`./${name}/`, import.meta.resolve("pdfjs-dist/package.json"))).replaceAll("\\", "/");
+
 try {
   const unpdf = await import("unpdf");
   finish(mode === "extract" ? await extract(unpdf) : await render(unpdf));
@@ -44,6 +53,7 @@ try {
   finish({ ok: false, error: String(error?.message ?? error) });
 }
 
+// Text needs no image decoders, so this keeps to unpdf's own build, which loads much faster.
 async function extract({ getDocumentProxy, extractText }) {
   const [range] = rest;
   const document = await getDocumentProxy(await readBytes());
@@ -54,9 +64,17 @@ async function extract({ getDocumentProxy, extractText }) {
   return { ok: true, totalPages, pages, looksScanned: characters < 50 * pages.length };
 }
 
-async function render({ getDocumentProxy, renderPageAsImage }) {
+async function render(unpdf) {
   const [outputDirectory, range, scaleText, maxPagesText] = rest;
-  const document = await getDocumentProxy(await readBytes());
+  const canvasImport = () => import("@napi-rs/canvas");
+  await unpdf.definePDFJSModule(() => import("pdfjs-dist/legacy/build/pdf.mjs"));
+  const document = await unpdf.getDocumentProxy(await readBytes(), {
+    CanvasFactory: await unpdf.createIsomorphicCanvasFactory(canvasImport),
+    wasmUrl: pdfjsFolder("wasm"),
+    iccUrl: pdfjsFolder("iccs"),
+    standardFontDataUrl: pdfjsFolder("standard_fonts"),
+    cMapUrl: pdfjsFolder("cmaps"),
+  });
   const totalPages = document.numPages;
   const selected = parsePageRange(range, totalPages);
   const maxPages = Number(maxPagesText);
@@ -67,10 +85,8 @@ async function render({ getDocumentProxy, renderPageAsImage }) {
   await mkdir(outputDirectory, { recursive: true });
   const rendered = [];
   for (const page of selected) {
-    const image = await renderPageAsImage(await readBytes(), page, {
-      scale: Number(scaleText) || 2,
-      canvasImport: () => import("@napi-rs/canvas"),
-    });
+    // The open document, not the bytes: unpdf would open the bytes again without the options above.
+    const image = await unpdf.renderPageAsImage(document, page, { scale: Number(scaleText) || 2, canvasImport });
     const target = join(outputDirectory, `page-${String(page).padStart(3, "0")}.png`);
     await writeFile(target, Buffer.from(image));
     rendered.push({ page, file: target });
