@@ -1,3 +1,5 @@
+import { createCanvas, loadImage } from "@napi-rs/canvas";
+import { spawnSync } from "child_process";
 import { existsSync } from "fs";
 import { mkdtemp, readFile, rm, writeFile } from "fs/promises";
 import { tmpdir } from "os";
@@ -35,6 +37,36 @@ function makePdf(pageTexts: string[]): Buffer {
   });
   objects[fontId - 1] = "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>";
 
+  let pdf = "%PDF-1.4\n";
+  const offsets: number[] = [];
+  objects.forEach((body, index) => {
+    offsets.push(pdf.length);
+    pdf += `${index + 1} 0 obj\n${body}\nendobj\n`;
+  });
+  const xrefOffset = pdf.length;
+  pdf += `xref\n0 ${objects.length + 1}\n0000000000 65535 f \n`;
+  for (const offset of offsets) pdf += `${String(offset).padStart(10, "0")} 00000 n \n`;
+  pdf += `trailer\n<< /Size ${objects.length + 1} /Root 1 0 R >>\nstartxref\n${xrefOffset}\n%%EOF\n`;
+  return Buffer.from(pdf, "latin1");
+}
+
+/**
+ * A one-page scan: a 16x16 fax-compressed (CCITT Group 4) image, white with a black bar down
+ * columns 4-11, filling a 160x160 page.
+ */
+function makeFaxPdf(): Buffer {
+  // Row 1: horizontal mode, 4 white, 8 black, then white to the edge. Each later row repeats the
+  // one above ("111"), and two end-of-line codes close the image.
+  const bits = `${"001" + "1011" + "000101" + "1"}${"111".repeat(15)}${"000000000001".repeat(2)}`;
+  const image = Buffer.from((bits.match(/.{1,8}/g) ?? []).map(byte => parseInt(byte.padEnd(8, "0"), 2)));
+  const draw = "160 0 0 160 0 0 cm /Im0 Do";
+  const objects = [
+    "<< /Type /Catalog /Pages 2 0 R >>",
+    "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+    "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 160 160] /Contents 4 0 R /Resources << /XObject << /Im0 5 0 R >> >> >>",
+    `<< /Length ${draw.length} >>\nstream\n${draw}\nendstream`,
+    `<< /Type /XObject /Subtype /Image /Width 16 /Height 16 /ColorSpace /DeviceGray /BitsPerComponent 1 /Filter /CCITTFaxDecode /DecodeParms << /K -1 /Columns 16 /Rows 16 >> /Length ${image.length} >>\nstream\n${image.toString("latin1")}\nendstream`,
+  ];
   let pdf = "%PDF-1.4\n";
   const offsets: number[] = [];
   objects.forEach((body, index) => {
@@ -101,6 +133,24 @@ describe("PDF reading", () => {
       expect(png.length).toBeGreaterThan(500);
     }
     await expect(renderPdfPages(join(root, "doc.pdf"), join(work, "x"), { maxPages: 2 })).rejects.toThrow(/at most 2/);
+  }, 60000);
+
+  it("renders a scanned page's fax-compressed image, not a blank page", async () => {
+    const file = join(root, "scan.pdf");
+    await writeFile(file, makeFaxPdf());
+    const { rendered } = await renderPdfPages(file, work, { scale: 1, maxPages: 1 });
+    const page = await loadImage(await readFile(rendered[0].file));
+    const context = createCanvas(page.width, page.height).getContext("2d");
+    context.drawImage(page, 0, 0);
+    const redAt = (x: number) => context.getImageData(x, 80, 1, 1).data[0];
+    expect(redAt(80)).toBeLessThan(50); // the black bar
+    expect(redAt(10)).toBeGreaterThan(200); // the paper beside it
+
+    // Exiting while the decoder was still compiling crashed Node on Windows, after the page was written.
+    const worker = workerCandidates(join(__dirname, "lib"))[0];
+    const run = spawnSync(process.execPath, [worker, "render", file, work, "", "1", "1"], { encoding: "utf-8" });
+    expect(run.stderr).toBe("");
+    expect(run.status).toBe(0);
   }, 60000);
 
   it("returns all of a long document's text, not just what fits in a pipe's buffer", async () => {

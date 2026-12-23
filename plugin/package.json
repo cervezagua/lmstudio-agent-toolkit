@@ -17,6 +17,7 @@
     "fast-glob": "^3.3.3",
     "linkedom": "^0.18.13",
     "marked": "^18.1.0",
+    "pdfjs-dist": "6.1.200",
     "playwright-core": "^1.63.0",
     "turndown": "^7.2.4",
     "unpdf": "^1.8.1",
