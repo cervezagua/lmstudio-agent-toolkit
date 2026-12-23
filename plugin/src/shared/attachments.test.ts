@@ -272,6 +272,30 @@ describe("attachmentContext", () => {
     await attachmentContext(ctl, message("q", [attached("a.pdf", "application/pdf")]), options);
     expect(ctl.statuses.at(-1)).toEqual({ status: "error", text: "Could not read the text of a.pdf" });
   });
+
+  it("does not report a scan as a failure, unless OCR is switched off", async () => {
+    const lastStatus = async (texts: Record<string, string | Error>, documentTools = true) => {
+      const ctl = controller(client(texts));
+      const files = Object.keys(texts).map(name => attached(name, "application/pdf"));
+      await attachmentContext(ctl, message("q", files), { ...options, documentTools });
+      return ctl.statuses.at(-1);
+    };
+    expect(await lastStatus({ "scan.pdf": "" })).toEqual({ status: "done", text: "scan.pdf is a scan, to be read with OCR" });
+    expect(await lastStatus({ "a.pdf": "", "b.pdf": "" })).toEqual({ status: "done", text: "a.pdf, b.pdf are scans, to be read with OCR" });
+    expect(await lastStatus({ "scan.pdf": "" }, false)).toEqual({
+      status: "error",
+      text: "scan.pdf is a scan: switch on agent-toolkit's Documents group to read it",
+    });
+    expect(await lastStatus({ "scan.pdf": "", "text.pdf": "A page with plenty of ordinary text." })).toEqual({
+      status: "done",
+      text: "Read 1 of 2 attached files; scan.pdf is a scan, to be read with OCR",
+    });
+    // A file that really failed is still an error, with or without a scan beside it.
+    expect(await lastStatus({ "scan.pdf": "", "broken.pdf": new Error("broken") })).toEqual({
+      status: "error",
+      text: "Could not read the text of the attached files; scan.pdf is a scan, to be read with OCR",
+    });
+  });
 });
 
 describe("keeping a document inside its frame", () => {

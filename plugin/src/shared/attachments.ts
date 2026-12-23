@@ -252,6 +252,21 @@ const RAG_PLUGIN_MARKERS = [
   "This is a Enriched Context Generation scenario",
 ];
 
+/**
+ * The line shown in the chat once the files are done. A scan is not a failure: the model is told to
+ * read it with ocr_document. It is one only when that tool is switched off.
+ */
+function readingStatus(names: string[], read: number, scans: string[], documentTools: boolean): { status: string; text: string } {
+  const all = names.length === 1 ? names[0] : "the attached files";
+  const scanNote =
+    `${scans.join(", ")} ${scans.length === 1 ? "is a scan" : "are scans"}` +
+    (documentTools ? ", to be read with OCR" : ": switch on agent-toolkit's Documents group to read " + (scans.length === 1 ? "it" : "them"));
+  if (scans.length > 0 && scans.length === names.length) return { status: documentTools ? "done" : "error", text: scanNote };
+  const outcome =
+    read > 0 ? `Read ${names.length === 1 ? all : `${read} of ${names.length} attached files`}` : `Could not read the text of ${all}`;
+  return { status: read > 0 ? "done" : "error", text: scans.length > 0 ? `${outcome}; ${scanNote}` : outcome };
+}
+
 function readOnHint(file: AttachedFile, name: string, shown: string, options: AttachmentContextOptions): string {
   const kind = kindOf(file);
   if (kind === "PDF") {
@@ -320,6 +335,7 @@ export async function attachmentContext(
   let left = await attachmentBudget(ctl, options.maxChars, options.usedChars);
   const sections: string[] = [];
   const steering: string[] = [];
+  const scans: string[] = [];
   let read = 0;
 
   for (const [index, file] of documents.entries()) {
@@ -354,6 +370,7 @@ export async function attachmentContext(
       ? `Read it with ocr_document, path "${name}".`
       : "To read it, the Documents group has to be switched on in agent-toolkit's settings; tell the user.";
     if (!words) {
+      if (scanned) scans.push(file.name);
       sections.push(
         `<attachment name="${name}">\n[${scanned ? `This PDF has no text layer: it is probably scanned. ${ocr}` : "This file has no text."}]\n</attachment>`,
       );
@@ -380,11 +397,7 @@ export async function attachmentContext(
   if (steering.length > 0) {
     ctl.createStatus({ status: "error", text: `agent-toolkit found text written to steer the model in ${steering.join(", ")}; it was marked as such` });
   }
-  status?.setState?.(
-    read > 0
-      ? { status: "done", text: `Read ${read === 1 && documents.length === 1 ? documents[0].name : `${read} of ${documents.length} attached files`}` }
-      : { status: "error", text: `Could not read the text of ${documents.length === 1 ? documents[0].name : "the attached files"}` },
-  );
+  status?.setState?.(readingStatus(documents.map(file => file.name), read, scans, options.documentTools));
 
   return [
     `The user attached ${documents.length === 1 ? "a file" : `${documents.length} files`} to this message. ` +
