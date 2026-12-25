@@ -147,5 +147,6 @@ export function read(site: { requests: string[] } | undefined, path: string): bo
 /** The links in an answer that point at the site, as paths. */
 export function siteLinks(answer: string, site: string): string[] {
   const escaped = site.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-  return [...answer.matchAll(new RegExp(`${escaped}(/[^\\s)\\]>"'<]*)?`, "g"))].map(m => (m[1] ?? "/").replace(/[.,;:]+$/, ""));
+  // A #section or ?query still points at the page.
+  return [...answer.matchAll(new RegExp(`${escaped}(/[^\\s)\\]>"'<]*)?`, "g"))].map(m => (m[1] ?? "/").replace(/[?#].*$/, "").replace(/[.,;:]+$/, "") || "/");
 }

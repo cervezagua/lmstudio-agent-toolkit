@@ -51,6 +51,7 @@ describe("the eval site", () => {
   it("finds links to pages that do not exist", () => {
     expect(linkProblems(`See ${site.url}/docs/timeouts.html.`, site)).toEqual([]);
     expect(linkProblems(`See ${site.url}/docs/ and ${site.url}/`, site)).toEqual([]);
+    expect(linkProblems(`See ${site.url}/docs/timeouts.html#defaults and ${site.url}/?ref=1.`, site)).toEqual([]);
     expect(linkProblems(`See [here](${site.url}/old/timeouts)`, site)).toEqual([`the answer links to pages that do not exist: /old/timeouts`]);
     expect(linkProblems("No links at all.", site)).toEqual(["the answer has no links to the sources"]);
     expect(linkProblems("No site.", undefined)).toEqual(["the answer has no links to the sources"]);
