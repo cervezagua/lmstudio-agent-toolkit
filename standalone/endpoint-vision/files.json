@@ -1,0 +1,12 @@
+{
+  "comment": "Files copied from plugin/src at the same relative paths by `npm run sync-standalone`. They are generated: edit the originals in plugin/src.",
+  "files": [
+    "groups/documents/lib/viewImage.ts",
+    "shared/compaction/history.ts",
+    "shared/errors.ts",
+    "shared/paths.ts",
+    "shared/redact.ts",
+    "shared/truncate.ts",
+    "shared/userAgent.ts"
+  ]
+}
