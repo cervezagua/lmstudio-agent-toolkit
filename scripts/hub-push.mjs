@@ -5,6 +5,7 @@
 //   --private   publish as private (only takes effect the first time it is pushed)
 //   --owner     publish under this Hub account or organization instead of the manifest's owner
 //   --yes       skip lms prompts (only works once this machine is already paired)
+//   --description <text>  replace the description shown on the Hub
 //   --dry-run   stage and show what would be pushed, without contacting the Hub
 import { readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
@@ -32,6 +33,13 @@ const isPrivate = flag("--private");
 const assumeYes = flag("--yes");
 const dryRun = flag("--dry-run");
 const owner = option("--owner");
+// The Hub keeps an artifact's description from its first push (or from what it was forked from).
+const description = option("--description");
+// lms runs through a shell, so the text is quoted, and characters a shell would act on are refused.
+if (description && /["%$`!\\^&|<>]/.test(description)) {
+  console.error('--description can\'t contain " % $ ` ! \\ ^ & | < or >.');
+  process.exit(1);
+}
 // Flags are removed above, so what is left is the plugin name, if one was given.
 const name = resolvePlugin(args[0]);
 
@@ -53,6 +61,9 @@ const ok = withStagedPlugin(name, stage => {
   }
   console.log(`\n=== Pushing ${target}`);
   // Without --yes, lms can show its pairing prompt the first time this machine publishes.
-  return runLms(["push", ...(assumeYes ? ["--yes"] : []), ...(isPrivate ? ["--private"] : [])], stage);
+  return runLms(
+    ["push", ...(assumeYes ? ["--yes"] : []), ...(isPrivate ? ["--private"] : []), ...(description ? ["--description", `"${description}"`] : [])],
+    stage,
+  );
 });
 process.exit(ok ? 0 : 1);
