@@ -1,3 +1,5 @@
+import { type SiteOptions } from "./site";
+
 /** One tool call the model made, with what came back. */
 export interface Call {
   name: string;
@@ -14,6 +16,8 @@ export interface RunRecord {
   /** Its final answer to each turn, in order. */
   answers: string[];
   calls: Call[];
+  /** For a task with a site: its address (http://127.0.0.1:port), the pages that exist, and the paths read. */
+  site?: { url: string; pages: string[]; requests: string[] };
 }
 
 export interface EvalTask {
@@ -36,6 +40,12 @@ export interface EvalTask {
   afterCall?: (call: Call, dir: string) => void;
   /** Settings that differ from the plugin's defaults, such as a group to switch on. */
   config?: Record<string, unknown>;
+  /**
+   * Serves the task's site/ folder on 127.0.0.1 for the run, with a SearXNG-style search over it, and
+   * points web search there: the sources are fixed, so a failure is the model's or the toolkit's.
+   * Write the pages about made-up things, so the model cannot answer from what it already knows.
+   */
+  site?: SiteOptions;
   /** Runs after the task's project/ folder is copied, for what cannot be a plain file (a git history, a PDF). */
   setup?: (dir: string) => Promise<void>;
   /** Returns what is wrong; an empty list is a pass. Checks the outcome, not which tools were used. */

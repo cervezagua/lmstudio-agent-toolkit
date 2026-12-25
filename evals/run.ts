@@ -23,6 +23,7 @@ import { capTools } from "../plugin/src/shared/compaction/capTools";
 import { stripThinking } from "../plugin/src/shared/compaction/history";
 import { runReply } from "../plugin/src/shared/compaction/reply";
 import { errorStats } from "./lib/hints";
+import { startSite } from "./lib/site";
 import { type Call, type EvalTask } from "./lib/task";
 
 const repo = join(__dirname, "..");
@@ -150,6 +151,8 @@ async function runOnce(model: any, client: any, systemPrompt: string, name: stri
   if (existsSync(join(taskDir, "project"))) await cp(join(taskDir, "project"), project, { recursive: true });
   else await mkdir(project);
   await task.setup?.(project);
+  // A site of its own for each run, so one run's reads never show in another's.
+  const site = task.site ? await startSite(join(taskDir, "site"), task.site) : undefined;
 
   const base = defaults(makeConfigSchematics());
   const everything = allGroups ? Object.fromEntries(ALL_ON.filter(key => key in base).map(key => [key, true])) : {};
@@ -161,6 +164,7 @@ async function runOnce(model: any, client: any, systemPrompt: string, name: stri
     ...task.config,
     ...everything,
     ...(installed ? INSTALLED_OFF : {}),
+    ...(site ? { searchBackend: "searxng", searxngUrl: site.url } : {}),
   };
   const globalConfig = { ...defaults(globalConfigSchematics), memoryDirectory: memory, skillsDirectory: skills };
   const history = sdk.Chat.from([{ role: "system", content: systemPrompt }]);
@@ -288,7 +292,9 @@ async function runOnce(model: any, client: any, systemPrompt: string, name: stri
     clearTimeout(timer);
   }
   const seconds = Math.round((Date.now() - started) / 1000);
-  problems.push(...(await task.check({ dir: project, answer, answers, calls }).catch(error => [`the check failed: ${error.message}`])));
+  const siteRecord = site && { url: site.url, pages: site.pages, requests: site.requests };
+  problems.push(...(await task.check({ dir: project, answer, answers, calls, site: siteRecord }).catch(error => [`the check failed: ${error.message}`])));
+  await site?.close();
   await rm(scratch, { recursive: true, force: true }).catch(() => {});
 
   const failedBefore = new Set<string>();
