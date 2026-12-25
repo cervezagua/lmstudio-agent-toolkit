@@ -1,0 +1,8 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><title>Timeouts – Brindle docs</title><meta name="description" content="How long Brindle waits."></head>
+<body>
+<nav><a href="/docs/">Docs</a> · <a href="/changelog.html">Changelog</a></nav>
+<main>
+<h1>Timeouts</h1><table><tr><th>Option</th><th>Default</th><th>What it limits</th></tr><tr><td><code>requestTimeout</code></td><td>45 seconds (45000 ms)</td><td>The whole request, from connecting to the last byte of the response.</td></tr><tr><td><code>connectTimeout</code></td><td>10 seconds</td><td>Opening the connection.</td></tr><tr><td><code>idleTimeout</code></td><td>60 seconds</td><td>How long a kept-alive connection may sit unused.</td></tr></table><p>Set any of them to 0 to wait forever.</p>
+</main>
+</body></html>

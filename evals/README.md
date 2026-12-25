@@ -55,6 +55,7 @@ Make a folder in `evals/tasks/` with:
 - `task.ts`: exports an `EvalTask` (see [lib/task.ts](lib/task.ts)) with `area`, `prompt`, any `config` that differs from the defaults, an optional `setup`, and `check`, which returns what is wrong (nothing means a pass).
   - A list of prompts runs as separate chats on the same project and memory, to test what carries over (see `remember-preference`).
   - `afterCall` runs as each tool result comes back, to change things under the model, such as a teammate editing a file it just read (see `teammate-edit`).
+  - `site` serves a `site/` folder of HTML pages on 127.0.0.1 for the run, with a SearXNG-style search over them, and points web search there, so a web task never depends on a live site. Pages can be listed in search but answer 404 (`dead`), or be reachable only by following links (`hidden`). Write them about made-up things, so the model can't answer from memory, and check with `linkProblems` and `read` from [lib/site.ts](lib/site.ts) (see `dead-link`).
   - Check behaviour with code the model never sees, rather than with the project's own tests, which a model can edit (see `python-durations`, `paging-bug`).
 
 Then run `npm run eval -- --self-test` to make sure the new check fails when nothing is done.
