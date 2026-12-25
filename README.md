@@ -127,6 +127,8 @@ It takes over LM Studio's reply loop for the chats it's enabled in; switch it of
 
 They're the same code as agent-toolkit's, so don't enable one alongside agent-toolkit with Web on, or the model sees the tool twice.
 
+**A model on another server: [endpoint-vision](standalone/endpoint-vision/README.md).** Chat in LM Studio with a model served by llama.cpp, vLLM, Ollama or any other OpenAI-compatible server, with your tools and images included. Its `look_at_image` tool lets the server's model look at an image file or link. Install it with `lms get cervezagua/endpoint-vision`.
+
 ### A system prompt to go with it
 
 Small models often know how to call a tool but not when to stop. [**agent-toolkit-prompt**](presets/agent-toolkit-prompt/README.md) is a preset that tells the model to look before editing, keep a task list, check its work, and never repeat a call that already failed. It sets the system prompt and nothing else. Get it from the [Hub](https://lmstudio.ai/cervezagua/agent-toolkit-prompt).
