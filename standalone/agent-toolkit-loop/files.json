@@ -10,6 +10,7 @@
     "shared/compaction/pinned.ts",
     "shared/compaction/reply.ts",
     "shared/compaction/summary.ts",
+    "shared/compaction/toolSessions.ts",
     "shared/compaction/transcript.ts",
     "shared/lmStudioHome.ts"
   ]

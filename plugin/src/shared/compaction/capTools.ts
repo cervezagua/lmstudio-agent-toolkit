@@ -5,7 +5,7 @@ const SMALL = 200;
 
 /**
  * Wraps tools so no single result can fill the context: each text in a result keeps its head and
- * tail within `perResult` characters, and all results of one reply share `budget` characters. The
+ * tail within `perResult` characters, and all results of one round share `budget` characters. The
  * result keeps its shape (an MCP result stays an MCP result), since some callers check it. The tool
  * still runs in full; only what the model reads is cut, and it is told so. A tool that throws gives
  * an "Error: ..." result instead of ending the reply. `refill` restores the
@@ -20,7 +20,7 @@ export function capTools<T extends { implementation: (...args: any[]) => any }>(
   tools: T[],
   options: { perResult: number; budget: number },
 ): T[] & { refill(): void; fit(chars: number): void; take(chars: number): void; startRound(): void } {
-  // Characters handed out since the last refill, and since the round began; the room left in the
+  // Characters handed out of the round's share, and since the round began; the room left in the
   // context as last measured, less what came after.
   let spent = 0;
   let sinceRound = 0;
@@ -102,6 +102,11 @@ export function capTools<T extends { implementation: (...args: any[]) => any }>(
     },
     fit: (chars: number) => void (room = Math.max(0, Math.floor(chars)) - sinceRound),
     take: (chars: number) => void (room -= Math.max(0, chars)),
-    startRound: () => void (sinceRound = 0),
+    // A new round has its whole share again: over a long reply, `room` is what keeps the context from
+    // filling, and a share for the reply as a whole ran out with room to spare.
+    startRound: () => {
+      sinceRound = 0;
+      spent = 0;
+    },
   });
 }

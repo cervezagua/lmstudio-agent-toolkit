@@ -1,9 +1,9 @@
-import { compact, type CompactOptions } from "./compact";
-import { fromChat, isFailure, isSideQuestion, roughSize, roughTokens, toMessageData, withoutSideQuestions, withoutThinking, withText, type Msg } from "./history";
+import { compact, type CompactOptions, earlierRecord, foldable } from "./compact";
+import { fromChat, isFailure, isSideQuestion, roughSize, roughTokens, stripThinking, toMessageData, withoutSideQuestions, withoutThinking, withText, type Msg } from "./history";
 import { maskToolResults } from "./mask";
 import { CHANGES, openTasks } from "./pinned";
-import { readSummaryState, writeSummaryState } from "./summary";
-import { updateTranscript } from "./transcript";
+import { readSummaryState, writeSummary, writeSummaryState } from "./summary";
+import { TRANSCRIPT_PATH, updateTranscript } from "./transcript";
 
 /**
  * Where a reply goes. agent-toolkit-loop shows it in LM Studio's chat; the eval runner records it.
@@ -45,11 +45,20 @@ export interface ReplySettings extends CompactOptions {
 
 /** Side questions answered from what is already known: at most this many earlier ones are kept. */
 const MAX_SIDE_EXCHANGES = 20;
-/** Times one reply may stop to make room between rounds of tool calls before it gives up trying. */
-const MAX_RESTARTS = 3;
+/**
+ * Times one reply may stop to make room between rounds however little that frees. After that it still
+ * stops, as often as the work needs, but only when it frees a useful amount: the model re-reads the
+ * prompt each time. A fixed limit left long replies with no room for tool output, and then none at all.
+ */
+const FREE_RESTARTS = 3;
+/**
+ * Times one exact call may give the same result in a reply. Making room lets a call be repeated, as
+ * its output may be hidden by then; this ends a model that only reads the same files over and over.
+ */
+const MAX_SAME_RESULT = 6;
 /** Tokens kept free of tool results: the template's markers around them, and a start on the next message. */
 const RESULT_MARGIN = 1000;
-/** Times one reply asks again for a tool call the SDK could not read. */
+/** Times in a row one reply asks again for a tool call the SDK could not read, with no call working in between. */
 const MAX_INVALID_RETRIES = 2;
 
 /**
@@ -67,6 +76,40 @@ function firstLine(content: string, max: number): string {
     }
   }
   return text.replace(/^Error:\s*/, "").split(/\r?\n/)[0].slice(0, max);
+}
+
+/** Times in a row one reply goes on after the server said its context is full, with no call working in between. */
+const MAX_FULL_RETRIES = 2;
+/**
+ * A remote model cannot count tokens, so its prompts are measured by their length, and code, JSON and
+ * paths run denser than the estimate: a 131k context was full at an estimate of about 105k.
+ */
+const REMOTE_SHARE = 0.8;
+
+/** The context a reply may use: the loaded size or the user's cap, less for a model whose tokens are only estimated. */
+export function usableContext(options: { remote: boolean; loaded?: number; cap: number }): number {
+  const { cap, loaded } = options;
+  if (options.remote) return Math.floor((cap || 32_768) * REMOTE_SHARE);
+  return cap > 0 ? Math.min(loaded ?? cap, cap) : (loaded ?? 32_768);
+}
+
+/** Whether an error is the model or its server saying that the prompt, or the reply, no longer fits the context. */
+export const isContextFull = (error: unknown) =>
+  /context (window|size|length)|context is full|context_length_exceeded|maximum context|prompt is too long/i.test(String((error as any)?.message ?? error));
+
+/**
+ * Whether two results are the same output. capTools cuts one to the room there was at the time, so
+ * the same file can come back at different lengths: a cut one is compared by its start and its end.
+ */
+function sameOutput(a: string, b: string): boolean {
+  if (a === b) return true;
+  const note = /(\\n|\n)\[cut to fit the context[\s\S]*$/;
+  if (!note.test(a) && !note.test(b)) return false;
+  const ends = (text: string) => {
+    const body = text.replace(note, "").replace(/^"|"$/g, "");
+    return `${body.slice(0, 90)}\n${body.slice(-90)}`;
+  };
+  return ends(a) === ends(b);
 }
 
 /**
@@ -110,7 +153,9 @@ export async function runReply(input: {
   /** For the eval runner: every message the reply produces, and every prediction's stats. */
   hooks?: { onMessage?: (message: any) => void; onPredictionCompleted?: (result: any) => void };
 }): Promise<void> {
-  const { sdk, model, out, settings } = input;
+  const { sdk, model, out } = input;
+  // A copy: a server that says its context is full sooner than estimated lowers what is usable.
+  const settings = { ...input.settings };
   const all = fromChat(input.history.getMessagesArray());
   const system = all[0]?.role === "system" ? all[0].text : "";
   const msgs = all.filter(m => m.role !== "system");
@@ -174,7 +219,9 @@ export async function runReply(input: {
   // The open tasks, restated at the very end where a small model attends most. A reminder stays on
   // the message it was added to in later prompts too: taken off, the prompt would differ from the
   // last one there, and the model re-read everything after it.
-  let prompt = compacted.msgs;
+  // Kept without thinking, as it is sent: a remote model's prompt is measured from this list, and
+  // thinking left in it was counted as filling a context it was no longer in.
+  let prompt = compacted.msgs.map(withoutThinking);
   const userTurns = prompt.filter(m => m.role === "user").length;
   const tasks = openTasks(withoutSideQuestions(msgs));
   const reminderDue = settings.taskReminderEvery > 0 && userTurns % settings.taskReminderEvery === 0;
@@ -198,6 +245,8 @@ export async function runReply(input: {
   // files until it runs out of rounds, each call "working". Waiting on a task, or checking whether a
   // server is up, is meant to repeat.
   const repeats = new Map<string, { content: string; count: number }>();
+  // The same count over the whole reply, which making room does not reset.
+  const sameResults = new Map<string, { content: string; count: number }>();
   const MEANT_TO_REPEAT = new Set(["task_output", "task_wait", "task_list", "run_command"]);
   // A refusal's text is not a result of the call, and must not reset or feed either count.
   const refused = new Set<string>();
@@ -243,27 +292,84 @@ export async function runReply(input: {
 
   const restartMask = { keepRounds: Math.max(1, settings.keepRounds - 2), maxResultChars: settings.maxResultChars };
   const headroom = Math.min(8000, Math.max(1500, Math.floor(settings.usable * 0.15)));
+  // Under the headroom, so output worth hiding builds up before the context runs out.
+  const usefulRoom = Math.floor(headroom / 2);
   let current = build(compacted.system, prompt);
   let produced: Msg[] = [];
   let roundsDone = 0;
   // The SDK's numbers for this round's calls, in order, and those of the last assistant message.
   let roundCallIds: number[] = [];
   let lastCallNumbers: number[] = [];
-  // A reply that ended with nothing but thinking is followed up once, not again and again.
+  // A reply that ended with nothing but thinking is followed up once, not again and again, until a
+  // tool call works: a long reply can end that way more than once.
   let nudgedEmpty = false;
   // A reply cut off with nothing to hide is tried once more, asked to fit in the room there is.
   let askedToFit = false;
-  // The prompt is rebuilt without earlier thinking at most once per reply just for that.
+  // Whether the prompt was rebuilt just to leave out thinking, and whether the model's template sends
+  // earlier thinking back at all (undefined until two rounds have shown it).
   let shedThinking = false;
+  let sendsThinking: boolean | undefined;
   // Times the reply stopped to make room (hiding older output, or leaving out thinking), and times
-  // it asked again for a tool call the SDK could not read: each has its own limit.
+  // in a row it asked again for a tool call the SDK could not read.
   let restarts = 0;
   let invalidRetries = 0;
   const carriedThinking = (list: Msg[]) => list.reduce((sum, m) => sum + roughTokens(m.text) - roughTokens(withoutThinking(m).text), 0);
+  const sizeOf = (list: Msg[]) => list.reduce((sum, m) => sum + roughSize(m), 0);
+  // Everything said so far, whole, for the record that replaces older steps: the conversation, then
+  // the finished messages of this reply. `prompt` has the same messages with older output hidden.
+  const conversation = withoutSideQuestions(msgs).map(withoutThinking);
+  const request = conversation.filter(m => m.role === "user").at(-1);
+  const written: Msg[] = [];
+  let replySummary: { text: string; upTo: number } | undefined;
+  let fullRetries = 0;
+  const foldGain = (list: Msg[]) => (settings.summarize ? foldable(list, settings.usable, request).gain : 0);
+  /**
+   * The prompt with older output hidden and, when that leaves it nearly full, everything before the
+   * last steps replaced by a record: the user's request stays word for word, and the steps are listed
+   * from the tool calls and summarized by the model. `now` is how full the context is.
+   */
+  const makeRoom = async (list: Msg[], now: number): Promise<{ msgs: Msg[]; hidden: boolean; folded: boolean }> => {
+    const masked = maskToolResults(list, restartMask);
+    const msgs = masked.msgs.map(withoutThinking);
+    const freed = sizeOf(list) - sizeOf(msgs);
+    const { cut, gain } = foldable(msgs, settings.usable, request);
+    const nearlyFull = now - freed > settings.usable * 0.75 || freed < usefulRoom;
+    if (!settings.summarize || !nearlyFull || gain < usefulRoom) return { msgs, hidden: masked.hidden > 0, folded: false };
+
+    const tail = msgs.slice(cut);
+    const all = [...conversation, ...written];
+    // Notes to the model (user messages without a number) are only in the prompt.
+    const older = all.slice(0, all.length - tail.filter(m => m.role !== "user" || m.n > 0).length);
+    const state = await readSummaryState(input.chatDir);
+    const previous = replySummary?.text ?? state.summary;
+    const fresh = replySummary ? older.slice(replySummary.upTo) : older.filter(m => m.n === 0 || m.n > state.coversUpTo);
+    let summary = previous;
+    try {
+      summary = await writeSummary(model, previous, fresh, { inputTokens: Math.floor(settings.usable * 0.5), signal: input.signal });
+      replySummary = { text: summary, upTo: older.length };
+    } catch (error) {
+      if (input.signal.aborted) throw error;
+      // Without a new summary, the last one and the list of steps still say what was done.
+    }
+    const asked = request && !tail.some(m => m.role === "user" && m.n === request.n) ? request : undefined;
+    const record = earlierRecord(older.filter(m => m !== asked), {
+      usable: settings.usable,
+      summary,
+      where:
+        `The conversation so far, and the first steps of the reply you are writing, were compacted to save context. The full text of the messages before this reply is in ${TRANSCRIPT_PATH} ` +
+        "in the chat's folder; for a step of this reply, read the file or make the call again if you need a detail.",
+    });
+    const tasks = openTasks(all);
+    const text = [record, ...(asked ? [`The request you are working on:\n${asked.text}`] : []), "(You already did the steps in the record. Carry on from there; do not start over.)", ...(tasks ? [`(${tasks})`] : [])].join("\n\n");
+    const opening: Msg = asked ? withText(asked, text) : { role: "user", text, calls: [], results: [], n: tail[0]?.n ?? 0 };
+    const opened = !asked && tail[0]?.role === "user" ? [withText(tail[0], `${text}\n\n${tail[0].text}`), ...tail.slice(1)] : [opening, ...tail];
+    return { msgs: opened, hidden: true, folded: true };
+  };
   const writesInParts = input.tools.some(t => t?.name === "write_file");
   // A note to the model at the end of the prompt, added to the user message there if there is one:
   // two user messages in a row break some templates.
-  const withNote = (list: Msg[], note: string): Msg[] => {
+  const withNote = (written: Msg[], note: string): Msg[] => {
+    const list = written.map(withoutThinking);
     const end = list.at(-1);
     if (end?.role === "user") return [...list.slice(0, -1), withText(end, `${end.text}\n\n${note}`)];
     return [...list, { role: "user", text: note, calls: [], results: [], n: 0 }];
@@ -288,6 +394,9 @@ export async function runReply(input: {
     // Tokens the last prediction filled, plus the rough size of the results that came after it.
     let used = 0;
     let promptTokens = 0;
+    // The size of this prompt as first sent, and what the reply had added to it by the last prediction.
+    let firstPromptTokens: number | undefined;
+    let addedBefore: Msg[] = [];
     let roundResults = 0;
     // Whether the restart about to happen hides old tool output (rather than only leaving out thinking).
     let hidesOutput = false;
@@ -298,6 +407,20 @@ export async function runReply(input: {
     let roundThought = false;
     // Whether the model wrote a tool call in the latest round that the SDK could not read at all.
     let roundUnreadable = false;
+    /**
+     * Tokens of thinking that a rebuilt prompt would leave out. Some templates drop it anyway, which
+     * shows in how much the prompt grew since this one was first sent. Until that is known, a rebuild
+     * is tried once.
+     */
+    const thinkingToShed = () => {
+      const earlier = carriedThinking(addedBefore);
+      if (sendsThinking === undefined && earlier >= 500 && firstPromptTokens !== undefined) {
+        const grown = promptTokens - firstPromptTokens;
+        sendsThinking = grown - sizeOf(addedBefore.map(withoutThinking)) > earlier / 2;
+      }
+      if (sendsThinking === false || (sendsThinking === undefined && shedThinking)) return 0;
+      return carriedThinking(produced);
+    };
     try {
       await model.act(current, input.tools, {
         signal,
@@ -372,6 +495,12 @@ export async function runReply(input: {
             finish(resultCallId, result.content);
             out.toolResult(resultCallId, result.id, result.content);
             if (result.id && refused.has(result.id)) continue;
+            if (!isFailure(result.content)) {
+              // A call worked, so the reply is getting somewhere: later slips get their own retries.
+              invalidRetries = 0;
+              nudgedEmpty = false;
+              fullRetries = 0;
+            }
             const key = result.id ? pendingKeys.get(result.id) : undefined;
             if (key && isFailure(result.content)) {
               const seen = failures.get(key);
@@ -380,11 +509,13 @@ export async function runReply(input: {
               // After a real change, the same tests failing the same way is news, not a loop, and a
               // call that failed before may work now.
               if (CHANGES.has(key.split(" ")[0]) && !/^"?No change/.test(result.content)) {
-                for (const other of [...repeats.keys()]) if (other !== key) repeats.delete(other);
+                for (const seen of [repeats, sameResults]) for (const other of [...seen.keys()]) if (other !== key) seen.delete(other);
                 failures.clear();
               }
               const seen = repeats.get(key);
               repeats.set(key, { content: result.content, count: seen?.content === result.content ? seen.count + 1 : 1 });
+              const same = sameResults.get(key);
+              sameResults.set(key, { content: result.content, count: same && sameOutput(same.content, result.content) ? same.count + 1 : 1 });
             }
           }
         },
@@ -401,6 +532,8 @@ export async function runReply(input: {
             used = promptTokens + roughTokens(result?.content ?? "");
             cutOff = false;
           }
+          firstPromptTokens ??= promptTokens;
+          addedBefore = [...produced];
           // The round's results must fit what is left, or the next prediction is refused outright
           // (a web page or PDF can be larger than the whole context). Room past the headroom is
           // still made by hiding older output, between rounds.
@@ -411,12 +544,19 @@ export async function runReply(input: {
         onRoundEnd: () => {
           // Leave the next round room to think and write a whole tool call: running out mid-call ends
           // the chat, and a model that reasons at length spends thousands of tokens before it writes.
-          if (!roundResults || used + roundResults + headroom <= settings.usable || restarts >= MAX_RESTARTS) return;
-          // Only worth a restart (the model re-reads the prompt) if there is old output to hide, or,
-          // once per reply, thinking from earlier rounds that the SDK sends back and a rebuilt prompt
-          // leaves out. Some templates drop that thinking anyway, so once is enough.
-          hidesOutput = maskToolResults([...prompt, ...produced], restartMask).hidden > 0;
-          if (!hidesOutput && (shedThinking || carriedThinking(produced) < 500)) return;
+          if (!roundResults || used + roundResults + headroom <= settings.usable) return;
+          // Only worth a restart (the model re-reads the prompt) if there is old output to hide,
+          // thinking from earlier rounds that the SDK sends back and a rebuilt prompt leaves out, or
+          // enough older steps to replace with a record of them.
+          const list = [...prompt, ...produced];
+          const masked = maskToolResults(list, restartMask);
+          hidesOutput = masked.hidden > 0;
+          const thinking = thinkingToShed();
+          const canFold = foldGain(masked.msgs.map(withoutThinking)) >= usefulRoom;
+          if (!canFold) {
+            if (!hidesOutput && thinking < (shedThinking ? usefulRoom : 500)) return;
+            if (restarts >= FREE_RESTARTS && sizeOf(list) - sizeOf(masked.msgs) + thinking < usefulRoom) return;
+          }
           if (!hidesOutput) shedThinking = true;
           overflowing = true;
           stop.abort();
@@ -442,6 +582,11 @@ export async function runReply(input: {
           if (repeated && repeated.count >= 2 && !MEANT_TO_REPEAT.has(request.name)) {
             const said = firstLine(repeated.content, 160);
             deny(`You already made this exact call twice and got the same result both times (${said}). Repeating it changes nothing: take the next step of the task.`);
+            return;
+          }
+          const same = sameResults.get(keyOf(request.name, request.arguments));
+          if (same && same.count >= MAX_SAME_RESULT && !MEANT_TO_REPEAT.has(request.name)) {
+            deny(`You already made this exact call ${same.count} times in this reply and it always gave the same result (${firstLine(same.content, 160)}). Work with what you know: take the next step of the task.`);
             return;
           }
           if (!input.confirm) {
@@ -477,6 +622,7 @@ export async function runReply(input: {
       // The model is told, and writes it again.
       if (!cutOff && roundUnreadable && produced.at(-1)?.role === "assistant" && invalidRetries < MAX_INVALID_RETRIES) {
         invalidRetries++;
+        written.push(...produced);
         prompt = withNote([...prompt, ...produced], "(Your last tool call was not valid JSON, so it could not be run. Write it again as one complete call.)");
         produced = [];
         current = build(compacted.system, prompt);
@@ -486,9 +632,15 @@ export async function runReply(input: {
       // A reply that ends inside the model's thinking, with no answer and no tool call, shows the
       // user nothing (a reasoning model can plan a command in its thinking and stop there). The
       // model is asked once to give its answer or make the call.
+      // Thinking can also come as plain text, opened with <think> and never closed.
+      const saidNothing = !stripThinking(roundSaid, { fresh: true }).trim();
       const lastCalls = produced.at(-1)?.role === "assistant" ? produced.at(-1)!.calls.length : 0;
-      if (!cutOff && roundThought && !roundSaid.trim() && roundCallIds.length === 0 && lastCalls === 0 && !nudgedEmpty) {
+      if (!cutOff && (roundThought || roundSaid.trim()) && saidNothing && roundCallIds.length === 0 && lastCalls === 0 && !nudgedEmpty) {
         nudgedEmpty = true;
+        // Sent back as an answer, unclosed thinking invites more of it.
+        const end = produced.at(-1);
+        if (end?.role === "assistant") produced[produced.length - 1] = { ...end, text: stripThinking(end.text, { fresh: true }), original: undefined };
+        written.push(...produced);
         prompt = withNote(
           [...prompt, ...produced],
           "(Your reply ended inside your thinking, with no answer and no tool call. Give your answer now, or make a tool call if one is still needed.)",
@@ -506,11 +658,15 @@ export async function runReply(input: {
       const end = produced.at(-1);
       const kept = end?.role === "assistant" && end.calls.length === 0 ? produced.slice(0, -1) : produced;
       const room = maskToolResults([...prompt, ...kept], restartMask);
+      const canFold = foldGain(room.msgs.map(withoutThinking)) >= usefulRoom;
       // Nothing to hide, typically on a small context with many tools: the model spent the room on
       // thinking, or on one big file in a single call. It goes again, told how much room there is.
       const free = settings.usable - promptTokens;
-      if (room.hidden === 0 && !askedToFit && free >= 1000) {
+      // Thinking from the rounds before counts as room too, as a rebuilt prompt leaves it out.
+      const canGoOn = canFold || room.hidden > 0 || (sendsThinking !== false && carriedThinking(kept) >= usefulRoom);
+      if (!canGoOn && !askedToFit && free >= 1000) {
         askedToFit = true;
+        written.push(...kept);
         const parts = writesInParts ? " Write a long file in parts: write_file with the first part, then write_file with append: true for each next part." : "";
         prompt = withNote(
           [...prompt, ...kept],
@@ -521,39 +677,71 @@ export async function runReply(input: {
         if (settings.showNotices) out.notice("Context: the reply was cut off by a full context, so the model was asked to go on in smaller steps.");
         continue;
       }
-      if (restarts >= MAX_RESTARTS || room.hidden === 0) {
+      // No limit needed: what was hidden or left out stays so, and going on again takes new output.
+      if (!canGoOn) {
         out.notice("Context: the context is full, so the reply was cut off. Start a new chat, or raise the model's context length.");
         return;
       }
       restarts++;
+      written.push(...kept);
+      const made = await makeRoom([...prompt, ...kept], settings.usable);
       prompt = withNote(
-        room.msgs,
-        "(Your last message was cut off because the context was full, so it was left out. Older tool output was hidden to make room: carry on from your last complete step.)",
+        made.msgs,
+        made.hidden
+          ? "(Your last message was cut off because the context was full, so it was left out. Older steps were shortened to make room: carry on from your last complete step.)"
+          : "(Your last message was cut off because the context was full, so it was left out. Think briefly, and carry on from your last complete step.)",
       );
       produced = [];
       // Output just hidden may need reading again, as its placeholder says.
       repeats.clear();
       failures.clear();
       current = build(compacted.system, prompt);
-      if (settings.showNotices) out.notice("Context: the reply was cut off by a full context, so older tool output was hidden and it went on.");
+      if (settings.showNotices) out.notice(`Context: the reply was cut off by a full context, so ${made.folded ? "its earlier steps were summarized" : made.hidden ? "older tool output was hidden" : "the model's earlier thinking was left out"} and it went on.`);
       continue;
     } catch (error) {
-      if (!overflowing || input.signal.aborted) throw error;
+      if (input.signal.aborted) throw error;
+      if (!overflowing) {
+        // The server refused the prompt, or cut the reply off, because the context is full: sooner
+        // than the estimate had it. The finished steps are kept, and the reply goes on with less.
+        if (!isContextFull(error) || fullRetries >= MAX_FULL_RETRIES) throw error;
+        const end = produced.at(-1);
+        const kept = end?.role === "assistant" && end.calls.length > 0 ? produced.slice(0, -1) : produced;
+        const list = [...prompt, ...kept];
+        const masked = maskToolResults(list, restartMask);
+        if (masked.hidden === 0 && carriedThinking(kept) < usefulRoom && foldGain(masked.msgs.map(withoutThinking)) < usefulRoom) throw error;
+        fullRetries++;
+        restarts++;
+        for (const [callId, state] of statusOf) if (state === "generatingToolCall") setStatus(callId, { type: "toolCallGenerationFailed", error: "The context was full before the call was finished." });
+        settings.usable = Math.max(Math.floor(settings.usable * 0.6), Math.min(settings.usable, Math.floor(estimate(compacted.system, list) * 0.95)));
+        written.push(...kept);
+        const made = await makeRoom(list, settings.usable);
+        prompt = withNote(made.msgs, "(Your last message was cut off because the context was full, so it was left out. Older steps were shortened to make room: carry on from your last complete step.)");
+        produced = [];
+        repeats.clear();
+        failures.clear();
+        current = build(compacted.system, prompt);
+        if (settings.showNotices) out.notice(`Context: the model's server said its context is full, so ${made.folded ? "the reply's earlier steps were summarized" : "older tool output and thinking were left out"} and it went on.`);
+        continue;
+      }
     }
-    // Make room and carry on from where the reply got to: older tool output is hidden (no model
-    // call, so the pause is short), the reply's own messages so far included.
+    // Make room and carry on from where the reply got to: older tool output is hidden, the reply's
+    // own messages so far included, and older steps are summarized if that is not enough.
     restarts++;
-    prompt = maskToolResults([...prompt, ...produced], restartMask).msgs;
+    written.push(...produced);
+    const made = await makeRoom([...prompt, ...produced], used + roundResults);
+    prompt = made.msgs;
     produced = [];
     current = build(compacted.system, prompt);
-    if (hidesOutput) {
+    if (made.hidden) {
       // Output just hidden may need reading again, as its placeholder says.
       repeats.clear();
       failures.clear();
     }
     if (settings.showNotices) {
       out.notice(
-        hidesOutput
+        made.folded
+          ? "Context: the reply was filling the context, so its earlier steps were summarized before it went on."
+          : made.hidden
           ? "Context: the reply was filling the context, so older tool output and thinking were left out before it went on."
           : "Context: the reply was filling the context, so the model's earlier thinking was left out before it went on.",
       );

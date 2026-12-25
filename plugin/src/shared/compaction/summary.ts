@@ -57,6 +57,39 @@ export async function writeSummaryState(chatDir: string, state: SummaryState) {
 }
 
 /**
+ * One summary: the previous one brought up to date with `msgs`. Throws when the model fails or
+ * writes nothing.
+ */
+export async function writeSummary(model: Summarizer, previous: string, msgs: Msg[], options: { inputTokens: number; signal?: AbortSignal }): Promise<string> {
+  // The newest of what is not covered yet, within the input budget; if more is left out, the
+  // transcript still has it, and the next update starts from where this one stopped.
+  const fresh = msgs.map(m => renderMessage(m, 1500));
+  const kept: string[] = [];
+  let used = roughTokens(previous) + 400;
+  for (const text of [...fresh].reverse()) {
+    used += roughTokens(text);
+    if (used > options.inputTokens) break;
+    kept.unshift(text);
+  }
+  const skipped = fresh.length - kept.length;
+  const prompt = [
+    `Previous summary:\n${previous || "(none yet)"}`,
+    `New part of the conversation${skipped ? ` (the oldest ${skipped} messages of it did not fit and are left out)` : ""}:\n\n${kept.join("\n\n")}`,
+  ].join("\n\n");
+
+  const result = await model.respond(
+    [
+      { role: "system", content: INSTRUCTIONS },
+      { role: "user", content: prompt },
+    ],
+    { maxTokens: MAX_SUMMARY_TOKENS, temperature: 0.2, signal: options.signal },
+  );
+  const summary = stripThinking(result.nonReasoningContent ?? result.content, { fresh: true }).trim();
+  if (!summary) throw new Error("the model wrote no summary");
+  return summary;
+}
+
+/**
  * The summary of everything in `older`, updated in place: the previous summary plus the messages it
  * does not cover yet, never a summary of summaries alone. Returns null when it cannot be had (the
  * model failed, or failed too often already); the caller then hides old output only.
@@ -72,32 +105,8 @@ export async function updateSummary(
   if (state.coversUpTo >= last && state.summary) return state.summary;
   if (state.failures >= MAX_SUMMARY_FAILURES) return state.summary || null;
 
-  // The newest of what is not covered yet, within the input budget; if more is left out, the
-  // transcript still has it, and the next update starts from where this one stopped.
-  const fresh = older.filter(m => m.n > state.coversUpTo).map(m => renderMessage(m, 1500));
-  const kept: string[] = [];
-  let used = roughTokens(state.summary) + 400;
-  for (const text of [...fresh].reverse()) {
-    used += roughTokens(text);
-    if (used > options.inputTokens) break;
-    kept.unshift(text);
-  }
-  const skipped = fresh.length - kept.length;
-  const prompt = [
-    `Previous summary:\n${state.summary || "(none yet)"}`,
-    `New part of the conversation${skipped ? ` (the oldest ${skipped} messages of it did not fit and are left out)` : ""}:\n\n${kept.join("\n\n")}`,
-  ].join("\n\n");
-
   try {
-    const result = await model.respond(
-      [
-        { role: "system", content: INSTRUCTIONS },
-        { role: "user", content: prompt },
-      ],
-      { maxTokens: MAX_SUMMARY_TOKENS, temperature: 0.2, signal: options.signal },
-    );
-    const summary = stripThinking(result.nonReasoningContent ?? result.content, { fresh: true }).trim();
-    if (!summary) throw new Error("the model wrote no summary");
+    const summary = await writeSummary(model, state.summary, older.filter(m => m.n > state.coversUpTo), options);
     await writeSummaryState(chatDir, { ...state, coversUpTo: last, summary, failures: 0 });
     return summary;
   } catch (error) {

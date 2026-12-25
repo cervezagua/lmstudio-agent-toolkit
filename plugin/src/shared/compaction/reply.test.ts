@@ -4,9 +4,9 @@ import { tmpdir } from "os";
 import { join } from "path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { capTools } from "./capTools";
-import { fromChat } from "./history";
+import { fromChat, roughSize } from "./history";
 import { openTasks } from "./pinned";
-import { runReply, type ReplyOutput, type ReplySettings } from "./reply";
+import { isContextFull, runReply, usableContext, type ReplyOutput, type ReplySettings } from "./reply";
 import { readSummaryState, writeSummaryState } from "./summary";
 import { updateTranscript } from "./transcript";
 
@@ -537,6 +537,24 @@ describe("runReply", () => {
     expect(events).toContain("text:Running it now.");
   });
 
+  // The whole message was "<think>I need continue. [...] Apply multi_edit exact.", as plain text: it
+  // looked like an answer, and the reply ended there.
+  it("asks for an answer when a reply is only thinking written as plain text", async () => {
+    const model = fakeModel(async (_chat, opts, call) => {
+      const text = call === 1 ? "<think>I need continue. Apply multi_edit exact." : call === 2 ? "<think>Which one?</think>Applied it." : "";
+      opts.onRoundStart(0);
+      opts.onPredictionFragment({ content: text, reasoningType: "none" });
+      opts.onMessage(ChatMessage.from({ role: "assistant", content: [{ type: "text", text }] } as any));
+      opts.onRoundEnd(0);
+    });
+    await run(model, [{ role: "user", content: "resume" }]);
+    // Asked once; thinking that is closed and followed by an answer is an answer.
+    expect(model.actCalls).toHaveLength(2);
+    const retry = model.actCalls[1].getMessagesArray().map((m: any) => m.getText());
+    expect(retry.at(-1)).toMatch(/^\(Your reply ended inside your thinking/);
+    expect(retry.join("\n")).not.toContain("<think>");
+  });
+
   it("follows up an empty reply only once", async () => {
     const model = fakeModel(async (_chat, opts) => {
       opts.onRoundStart(0);
@@ -747,7 +765,7 @@ describe("runReply", () => {
   });
 
   // The follow-ups for an empty or cut-off reply used up the restarts meant for making room.
-  it("keeps all its restarts for making room after a reply was followed up", async () => {
+  it("goes on making room as often as it frees a useful amount, after a follow-up too", async () => {
     const model = fakeModel(async (_chat, opts, call) => {
       if (call === 1) {
         opts.onRoundStart(0);
@@ -755,6 +773,7 @@ describe("runReply", () => {
         opts.onRoundEnd(0);
         return;
       }
+      if (call > 7) return;
       for (const [round, id] of [[0, "r1"], [1, "r2"]] as const) {
         opts.onRoundStart(round);
         opts.onPredictionCompleted({ stats: { promptTokensCount: round ? 9000 : 2000, predictedTokensCount: 100 } });
@@ -765,8 +784,213 @@ describe("runReply", () => {
       }
     });
     await run(model, [{ role: "user", content: "read everything" }], { usable: 10_000, keepRounds: 3 });
-    // The follow-up, three restarts that make room, and the last try that goes on as it is.
-    expect(model.actCalls).toHaveLength(5);
+    // The follow-up, six restarts that make room, and the round that ends the reply.
+    expect(model.actCalls).toHaveLength(8);
+  });
+
+  /**
+   * A model that works through `rounds` calls of read_file in one reply, thinking before each, and
+   * sees its context fill as a real one does. `remote`: it reports no token counts, but the server
+   * still refuses a prompt that is too big.
+   */
+  const longTask = async (options: { usable: number; rounds: number; thinking: number; result: number; remote?: boolean; dropsThinking?: boolean; samePath?: boolean; args?: number; density?: number; context?: number; history?: any[] }) => {
+    const { usable, rounds } = options;
+    const context = options.context ?? usable;
+    const end = "__LM_STUDIO_INTERNAL_LSEP_SYNTHETIC_REASONING_END_f4e9a8d2c6b14d0c9e5f3a7b8c1d2e6a__";
+    const tools = capTools([{ name: "read_file", implementation: async () => "z".repeat(options.result) }], { perResult: 14_000, budget: Math.floor(usable * 0.5 * 3.5) });
+    const results: string[] = [];
+    let done = 0;
+    let biggest = 0;
+    let refusals = 0;
+    const size = (messages: any[]) =>
+      fromChat(messages).reduce((sum, m) => sum + roughSize(options.dropsThinking ? { ...m, text: m.text.replace(/^[\s\S]*__/, "") } : m), 0);
+    const model: any = fakeModel(async (chat, opts, call) => {
+      if (call > 150) throw new Error("the reply never ends");
+      const messages = [...chat.getMessagesArray()];
+      for (let round = 0; done < rounds; round++) {
+        opts.onRoundStart(round);
+        const prompt = Math.ceil(size(messages) * (options.density ?? 1));
+        if (prompt >= context) refusals++;
+        else biggest = Math.max(biggest, prompt);
+        if (prompt >= context) throw new Error(`request exceeds the context window: prompt (${prompt} tokens)`);
+        const id = `c${call}-${round}`;
+        const args = { path: options.samePath ? "same.txt" : `f${done}.txt`, ...(options.args ? { content: "w".repeat(options.args) } : {}) };
+        const text = `${"t".repeat(options.thinking)}${end}Next.`;
+        const request = { id, name: "read_file", arguments: args };
+        let denied = "";
+        await opts.guardToolCall(round, round, { toolCallRequest: request, allow: () => {}, deny: (reason: string) => (denied = reason) });
+        opts.onToolCallRequestEnd(round, round, { toolCallRequest: request });
+        opts.onPredictionCompleted(options.remote ? { content: text } : { stats: { promptTokensCount: prompt, predictedTokensCount: Math.ceil(text.length / 3.5) } });
+        const asked = assistantCall(id, "read_file", args, text);
+        opts.onMessage(asked);
+        const content = denied ? JSON.stringify({ error: denied }) : String(await tools[0].implementation());
+        const answer = toolResult(id, content);
+        opts.onMessage(answer);
+        messages.push(asked, answer);
+        results.push(content);
+        done++;
+        opts.onRoundEnd(round);
+        if (opts.signal.aborted) throw abortError();
+      }
+    });
+    if (options.remote) {
+      delete model.countTokens;
+      delete model.applyPromptTemplate;
+    }
+    const { events, out } = recorder();
+    await runReply({
+      sdk: { Chat },
+      model,
+      history: chatOf(options.history ?? [{ role: "user", content: "read everything" }]),
+      tools,
+      refillToolBudget: tools.refill,
+      fitToolResults: tokens => tools.fit(tokens * 2.5),
+      takeToolRoom: tokens => tools.take(tokens * 2.5),
+      startToolRound: tools.startRound,
+      toolTokens: 0,
+      chatDir,
+      settings: { ...settings, usable },
+      out,
+      signal: new AbortController().signal,
+    });
+    return { model, results, events, done, biggest, refusals };
+  };
+
+  // Room was made three times in a reply and never again: in a real chat, most of the output after
+  // that was cut to a few hundred characters and the model was told to stop calling tools.
+  it("gives tool output its room all through a long reply", async () => {
+    const { model, results, done } = await longTask({ usable: 32_000, rounds: 250, thinking: 300, result: 3500 });
+    expect(done).toBe(250);
+    expect(model.actCalls.length).toBeGreaterThan(4);
+    expect(results.filter(r => r.length !== 3500)).toEqual([]);
+  });
+
+  // Thinking already left out of a remote model's prompt was still counted as filling the context.
+  it("keeps a remote model that thinks at length within its context, with room for tool output", async () => {
+    const { model, results, done, biggest } = await longTask({ usable: 32_000, rounds: 60, thinking: 12_000, result: 1500, remote: true });
+    expect(done).toBe(60);
+    // One round of long thinking can take the last of the room just before more is made.
+    expect(results.filter(r => r.length !== 1500).length).toBeLessThanOrEqual(1);
+    expect(biggest).toBeLessThan(32_000);
+    // Nor does it start over after every round.
+    expect(model.actCalls.length).toBeLessThan(30);
+  });
+
+  it("does not start over again and again for thinking the model's template drops anyway", async () => {
+    const { model, done } = await longTask({ usable: 12_000, rounds: 30, thinking: 9000, result: 250, dropsThinking: true });
+    expect(done).toBe(30);
+    expect(model.actCalls.length).toBeLessThanOrEqual(2);
+  });
+
+  // Making room lets a call be made again, which must not let a stuck model go on for ever.
+  it("refuses a call that keeps giving the same result, however often room is made", async () => {
+    const { results } = await longTask({ usable: 16_000, rounds: 40, thinking: 6000, result: 9000, samePath: true });
+    expect(results.filter(r => !r.startsWith("{")).length).toBeLessThanOrEqual(6);
+    expect(results.at(-1)).toMatch(/You already made this exact call/);
+  });
+
+  // A reply of 221 tool calls ended at its third unreadable one, though the model had recovered twice.
+  // Only tool output was ever hidden, so files the model wrote itself filled the context.
+  it("summarizes a reply's earlier steps when hiding output is not enough, keeping the request word for word", async () => {
+    const { model, done, biggest, events } = await longTask({
+      usable: 16_000,
+      rounds: 60,
+      thinking: 300,
+      result: 60,
+      args: 4000,
+      history: [{ role: "system", content: "sys" }, { role: "user", content: "Hello" }, { role: "assistant", content: "Hi." }, { role: "user", content: "Write all 60 files, tabs only." }],
+    });
+    expect(done).toBe(60);
+    expect(biggest).toBeLessThan(16_000);
+    expect(events).toContain("notice:Context: the reply was filling the context, so its earlier steps were summarized before it went on.");
+    const last = model.actCalls.at(-1).getMessagesArray();
+    expect(last.map((m: any) => m.getRole()).slice(0, 3)).toEqual(["system", "user", "assistant"]);
+    const opening = last[1].getText();
+    // One record, however often it was made; the request stands outside it, once.
+    expect(opening.match(/<earlier-conversation /g)).toHaveLength(1);
+    expect(opening.split("</earlier-conversation>")[1]).toMatch(/The request you are working on:\nWrite all 60 files, tabs only\./);
+    expect(opening.match(/tabs only/g)).toHaveLength(1);
+    expect(opening).toMatch(/\[#m2\] Hello/);
+    expect(opening).toMatch(/## Summary\nA regex is a pattern\./);
+    // Not stopping to make room after every step.
+    expect(model.actCalls.length).toBeLessThan(25);
+  });
+
+  it("only hides output when summaries are switched off", async () => {
+    const model = fakeModel(async (_chat, opts, call) => {
+      if (call > 1) return;
+      for (let round = 0; round < 4; round++) {
+        opts.onRoundStart(round);
+        opts.onPredictionCompleted({ stats: { promptTokensCount: 2500 * (round + 1), predictedTokensCount: 100 } });
+        opts.onMessage(assistantCall(`w${round}`, "write_file", { path: `${round}.txt`, content: "w".repeat(8000) }));
+        opts.onMessage(toolResult(`w${round}`, "ok"));
+        opts.onRoundEnd(round);
+        if (opts.signal.aborted) throw abortError();
+      }
+    });
+    await run(model, [{ role: "user", content: "write" }], { usable: 10_000, summarize: false });
+    expect(model.respondCalls).toHaveLength(0);
+    expect(model.actCalls).toHaveLength(1);
+  });
+
+  // The server counted 130,566 tokens where the estimate was about 105,000: it refused the prompt,
+  // and the reply ended there.
+  it("goes on when a server says its context is full sooner than estimated", async () => {
+    const { done, refusals } = await longTask({ usable: 32_000, context: 32_000, density: 1.35, rounds: 80, thinking: 2000, result: 3000, args: 1500, remote: true });
+    expect(refusals).toBeGreaterThan(0);
+    // It learns from it: the server is not asked again and again with too much.
+    expect(refusals).toBeLessThanOrEqual(2);
+    expect(done).toBe(80);
+  });
+
+  it("gives up with the server's reason when it keeps saying its context is full, or for any other error", async () => {
+    const steps = [{ role: "user", content: "go" }];
+    const failing = (message: string) =>
+      fakeModel(async (_chat, opts) => {
+        opts.onRoundStart(0);
+        opts.onMessage(assistantCall("a", "read_file", { path: "a.txt" }));
+        opts.onMessage(toolResult("a", "Error: nope"));
+        for (let k = 0; k < 9; k++) {
+          opts.onMessage(assistantCall(`a${k}`, "write_file", { path: `${k}`, content: "w".repeat(9000) }));
+          opts.onMessage(toolResult(`a${k}`, "Error: nope"));
+        }
+        opts.onRoundStart(1);
+        throw new Error(message);
+      });
+    const full = failing("request exceeds the context window: prompt (131100 tokens)");
+    await expect(run(full, steps, { usable: 20_000 })).rejects.toThrow(/131100/);
+    expect(full.actCalls).toHaveLength(3);
+    const other = failing("connection refused");
+    await expect(run(other, steps, { usable: 20_000 })).rejects.toThrow(/refused/);
+    expect(other.actCalls).toHaveLength(1);
+  });
+
+  it("leaves a margin for a remote model, whose tokens are only estimated", () => {
+    expect(usableContext({ remote: true, cap: 110_000 })).toBe(88_000);
+    expect(usableContext({ remote: true, cap: 0 })).toBe(26_214);
+    expect(usableContext({ remote: false, cap: 0, loaded: 16_000 })).toBe(16_000);
+    expect(usableContext({ remote: false, cap: 20_000, loaded: 16_000 })).toBe(16_000);
+    expect(isContextFull(new Error("The server cut this reply off: its context is full, or its limit was reached."))).toBe(true);
+    expect(isContextFull(new Error("Could not reach http://localhost:8080"))).toBe(false);
+  });
+
+  it("gives a later slip its own retries once a tool call has worked", async () => {
+    const model = fakeModel(async (_chat, opts, call) => {
+      if (call > 6) return;
+      opts.onRoundStart(0);
+      opts.onMessage(assistantCall(`ok${call}`, "read_file", { path: `f${call}.txt` }));
+      opts.onMessage(toolResult(`ok${call}`, "fine"));
+      opts.onRoundEnd(0);
+      opts.onRoundStart(1);
+      if (call % 2) {
+        opts.onToolCallRequestStart(1, 9, {});
+        opts.onToolCallRequestFailure(1, 9, new Error("Unterminated string in JSON"));
+      } else opts.onPredictionFragment({ content: "Hmm.", reasoningType: "reasoning" });
+      opts.onMessage(ChatMessage.from({ role: "assistant", content: [{ type: "text", text: "" }] } as any));
+      opts.onRoundEnd(1);
+    });
+    await run(model, [{ role: "user", content: "do it all" }]);
+    expect(model.actCalls).toHaveLength(7);
   });
 
   it("lets a call that failed be tried again after a change, documents and commits included", async () => {

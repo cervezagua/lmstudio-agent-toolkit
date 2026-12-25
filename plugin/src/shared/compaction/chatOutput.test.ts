@@ -220,9 +220,12 @@ describe("agent-toolkit-loop in LM Studio's chat", () => {
   });
 
   it("closes the card when the reply is stopped while an approval is waiting", async () => {
-    const lmStudio = fakeLmStudio(() => "never");
+    // Stopped once the approval is asked for: after a fixed time, a busy computer stopped it too early.
+    const lmStudio = fakeLmStudio(() => {
+      setTimeout(() => lmStudio.abort.abort(), 0);
+      return "never";
+    });
     const model = fakeModel([[{ calls: [{ id: "a", name: "run_command" }] }]]);
-    setTimeout(() => lmStudio.abort.abort(), 20);
     expect(await reply(lmStudio, model, [tool("run_command", () => "ok")])).toEqual([]);
     expect(cardOf(lmStudio.steps, 100)).toMatch(/toolCallDenied|toolCallFailed/);
   });
